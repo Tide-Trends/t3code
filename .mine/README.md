@@ -2,8 +2,9 @@
 
 This fork (`Tide-Trends/t3code`) builds a personal T3 Code that stays on the official nightly track and adds:
 
-1. **Upstream PRs** listed in [`prs.txt`](prs.txt) (applied as patches on top of each nightly), and
-2. **Your own changes** on the `mine/features` branch.
+1. **Upstream PRs** listed in [`prs.txt`](prs.txt) (applied as patches on top of each nightly),
+2. **Your own changes** on the `mine/features` branch, and
+3. **Local patches** in `.mine/patches/*.patch` (applied after PRs and `mine/features`, e.g. fixes on top of unmerged PRs).
 
 ## How it works
 

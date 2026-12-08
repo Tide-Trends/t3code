@@ -1,0 +1,41 @@
+diff --git a/apps/server/src/computerUse/nativeWorker.test.ts b/apps/server/src/computerUse/nativeWorker.test.ts
+index 2896c9acec..405e834cbb 100644
+--- a/apps/server/src/computerUse/nativeWorker.test.ts
++++ b/apps/server/src/computerUse/nativeWorker.test.ts
+@@ -101,6 +101,18 @@ it.each([
+   ['"pid"=35089\n"ApplicationType"="Foreground"\n', { pid: 35089, foreground: true }],
+   ['"pid"=30619\n"ApplicationType"="UIElement"\n', { pid: 30619, foreground: false }],
+   ['"pid"=29302\n"ApplicationType"="BackgroundOnly"\n', undefined],
++  [
++    '[ NULL ]  [ NULL ]  \n    bundleID=[ NULL ] \n    pid = 1256 !cgsConnection !signalled type="Foreground" flavor=[ NULL ]  Version=[ NULL ]  Arch=!!none \n',
++    { pid: 1256, foreground: true },
++  ],
++  [
++    '[ NULL ]  [ NULL ]  \n    pid = 30619 !cgsConnection !signalled type="UIElement" flavor=[ NULL ]\n',
++    { pid: 30619, foreground: false },
++  ],
++  [
++    '[ NULL ]  [ NULL ]  \n    pid = 29302 !cgsConnection !signalled type="BackgroundOnly" flavor=[ NULL ]\n',
++    undefined,
++  ],
+   ["", undefined],
+ ])("reads a GUI app's pid from lsappinfo info %#", (info, app) => {
+   expect(launchServicesApp(info)).toEqual(app);
+diff --git a/apps/server/src/computerUse/nativeWorker.ts b/apps/server/src/computerUse/nativeWorker.ts
+index 1977b4b6ed..e3f7ed4f52 100644
+--- a/apps/server/src/computerUse/nativeWorker.ts
++++ b/apps/server/src/computerUse/nativeWorker.ts
+@@ -279,8 +279,11 @@ const lsappinfo = (args: string[]) =>
+ 
+ /** The pid of one app from `lsappinfo info -only pid -only applicationtype`, when it is a GUI app. */
+ export function launchServicesApp(info: string): { pid: number; foreground: boolean } | undefined {
+-  const pid = /^"pid"=(\d+)$/m.exec(info)?.[1];
+-  const type = /^"ApplicationType"="(Foreground|UIElement)"$/m.exec(info)?.[1];
++  const pid = (/^"pid"=(\d+)$/m.exec(info) ?? /\bpid = (\d+)\b/.exec(info))?.[1];
++  const type = (
++    /^"ApplicationType"="(Foreground|UIElement)"$/m.exec(info) ??
++    /\btype="(Foreground|UIElement)"/.exec(info)
++  )?.[1];
+   return pid && type ? { pid: Number(pid), foreground: type === "Foreground" } : undefined;
+ }
+ 

@@ -143,6 +143,21 @@ if ! git merge --quiet --no-ff --no-edit -m "mine: merge mine/features" origin/m
   fail "mine/features conflicts with $TAG. Ask Claude to rebase it."
 fi
 
+for patch in .mine/patches/*.patch; do
+  [ -f "$patch" ] || continue
+  name=$(basename "$patch")
+  if git apply --check --reverse "$patch" 2>/dev/null; then
+    echo "Patch $name is already applied; skipping."
+    continue
+  fi
+  if ! git apply --3way --index "$patch"; then
+    git status --short | grep -E '^(UU|AA|DU|UD) ' || true
+    git reset --quiet --hard
+    fail "Patch $name no longer applies cleanly on $TAG +$APPLIED."
+  fi
+  git commit --quiet --no-verify -m "mine: apply patch $name"
+done
+
 echo "== install deps"
 vp i || fail "Dependency install failed"
 echo "== typecheck"
