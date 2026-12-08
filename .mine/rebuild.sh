@@ -1,0 +1,171 @@
+#!/bin/bash
+# Rebuild "your own" T3 Code: newest upstream nightly + PRs in .mine/prs.txt + branch mine/features.
+#
+#   .mine/rebuild.sh            build if anything changed, then offer to install
+#   .mine/rebuild.sh --force    rebuild even if nothing changed
+#   .mine/rebuild.sh --install  only install an already-built (staged) app, if T3 Code isn't running
+#
+# Runs every few hours from launchd (see .mine/README.md). Logs: ~/Library/Logs/t3code-mine/
+set -euo pipefail
+
+REPO="$HOME/Projects/t3code-mine"
+STATE="$HOME/Library/Application Support/t3code-mine"
+LOGDIR="$HOME/Library/Logs/t3code-mine"
+APP_NAME="T3 Code (Nightly)"
+APP="/Applications/$APP_NAME.app"
+BACKUP="$HOME/Applications/$APP_NAME (official backup).app"
+STAGED="$STATE/staged/$APP_NAME.app"
+UPSTREAM_REPO="pingdotgg/t3code"
+
+export PATH="$HOME/.local/share/vite-plus/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
+[ -f "$HOME/.config/vite-plus/env" ] && . "$HOME/.config/vite-plus/env"
+export GIT_TERMINAL_PROMPT=0
+
+mkdir -p "$STATE/staged" "$LOGDIR"
+LOG="$LOGDIR/rebuild-$(date +%Y%m%d-%H%M%S).log"
+exec > >(tee -a "$LOG") 2>&1
+ls -1t "$LOGDIR"/rebuild-*.log 2>/dev/null | tail -n +31 | xargs -I{} rm -f "{}"
+
+notify() { osascript -e "display notification \"$2\" with title \"$1\"" >/dev/null 2>&1 || true; }
+fail() { echo "FAILED: $*"; notify "T3 Code (Mine) build failed" "$*"; echo "$*" > "$STATE/last-error"; exit 1; }
+
+# One run at a time.
+LOCK="$STATE/lock"
+if ! mkdir "$LOCK" 2>/dev/null; then
+  if [ -f "$LOCK/pid" ] && kill -0 "$(cat "$LOCK/pid")" 2>/dev/null; then echo "Another rebuild is running."; exit 0; fi
+  rm -rf "$LOCK"; mkdir "$LOCK"
+fi
+echo $$ > "$LOCK/pid"
+trap 'rm -rf "$LOCK"' EXIT
+
+app_running() { pgrep -f "/Applications/$APP_NAME.app/Contents/MacOS/" >/dev/null 2>&1; }
+
+install_staged() {
+  [ -d "$STAGED" ] || { echo "Nothing staged."; return 0; }
+  if app_running; then echo "T3 Code is running; staged build waits."; return 0; fi
+  # Keep the official signed app once, as a fallback.
+  if [ -d "$APP" ] && [ ! -d "$BACKUP" ] && codesign -dv "$APP" 2>&1 | grep -q '^TeamIdentifier=[A-Z0-9]\{10\}$'; then
+    mkdir -p "$HOME/Applications"
+    echo "Backing up official app to $BACKUP"
+    ditto "$APP" "$BACKUP"
+  fi
+  echo "Installing staged build into $APP"
+  rm -rf "$APP.mine-old"
+  [ -d "$APP" ] && mv "$APP" "$APP.mine-old"
+  if ditto "$STAGED" "$APP"; then
+    xattr -dr com.apple.quarantine "$APP" 2>/dev/null || true
+    rm -rf "$APP.mine-old" "$STAGED"
+    cp "$STATE/staged-build" "$STATE/installed-build" 2>/dev/null || true
+    echo "Installed $(cat "$STATE/installed-build" 2>/dev/null)"
+    notify "T3 Code (Mine) updated" "$(head -1 "$STATE/installed-build" 2>/dev/null)"
+  else
+    rm -rf "$APP"; mv "$APP.mine-old" "$APP"
+    fail "Could not copy the new app into /Applications"
+  fi
+}
+
+offer_restart() {
+  # Ask (from launchd) whether to restart now; "Later" keeps the staged build for the next quiet moment.
+  local answer
+  answer=$(osascript -e "display dialog \"A new build of T3 Code (Mine) is ready:\n$(head -1 "$STATE/staged-build")\n\nRestart T3 Code now to install it? Running agents will stop.\" buttons {\"Later\", \"Restart now\"} default button \"Later\" with title \"T3 Code (Mine)\" giving up after 1800" 2>/dev/null || true)
+  if [[ "$answer" == *"Restart now"* ]]; then
+    osascript -e "tell application \"$APP_NAME\" to quit" >/dev/null 2>&1 || true
+    for _ in $(seq 1 60); do app_running || break; sleep 1; done
+    app_running && { echo "T3 Code did not quit; leaving build staged."; return 0; }
+    install_staged
+    open "$APP"
+  fi
+}
+
+if [ "${1:-}" = "--install" ]; then install_staged; exit 0; fi
+
+cd "$REPO"
+echo "== $(date) rebuild start"
+git fetch --quiet origin
+git fetch --quiet --tags upstream
+git fetch --quiet upstream main
+
+TAG=$(git tag -l 'v*-nightly.*' --sort=-creatordate | head -1)
+[ -n "$TAG" ] || fail "No upstream nightly tag found"
+VERSION="${TAG#v}"
+FEATURES_SHA=$(git rev-parse origin/mine/features)
+
+# PR list comes from the pushed mine/features branch.
+PRS=$(git show origin/mine/features:.mine/prs.txt | sed 's/#.*//' | tr -s ' \t' '\n' | grep -E '^[0-9]+$' || true)
+PR_STATE=""
+for pr in $PRS; do
+  head=$(gh pr view "$pr" -R "$UPSTREAM_REPO" --json headRefOid --jq .headRefOid) || fail "Could not read PR #$pr"
+  PR_STATE="$PR_STATE $pr@$head"
+done
+FINGERPRINT="$TAG features@$FEATURES_SHA$PR_STATE"
+echo "Inputs: $FINGERPRINT"
+
+if [ "${1:-}" != "--force" ] && { [ "$FINGERPRINT" = "$(sed -n 2p "$STATE/installed-build" 2>/dev/null)" ] || [ "$FINGERPRINT" = "$(sed -n 2p "$STATE/staged-build" 2>/dev/null)" ]; }; then
+  echo "Nothing changed since the last build."
+  install_staged
+  exit 0
+fi
+
+# Fresh build branch: nightly tag -> PRs -> your features.
+git reset --quiet --hard
+git clean -fdq -e node_modules -e .mine-local
+git checkout --quiet -B mine/build "$TAG"
+
+APPLIED=""
+for pr in $PRS; do
+  info=$(gh pr view "$pr" -R "$UPSTREAM_REPO" --json state,mergeCommit --jq '.state + " " + (.mergeCommit.oid // "")')
+  st=${info%% *}; mc=${info#* }
+  if [ "$st" = "MERGED" ] && [ -n "$mc" ] && git merge-base --is-ancestor "$mc" "$TAG" 2>/dev/null; then
+    echo "PR #$pr is already in $TAG; skipping (you can remove it from prs.txt)."
+    continue
+  fi
+  git fetch --quiet upstream "pull/$pr/head:refs/mine/pr/$pr" --force
+  base=$(git merge-base "refs/mine/pr/$pr" upstream/main)
+  git diff --binary "$base" "refs/mine/pr/$pr" > "$STATE/pr-$pr.patch"
+  if ! git apply --3way --index "$STATE/pr-$pr.patch"; then
+    git status --short | grep -E '^(UU|AA|DU|UD) ' || true
+    git reset --quiet --hard
+    fail "PR #$pr no longer applies cleanly on $TAG (conflict). Ask Claude to refresh it."
+  fi
+  git commit --quiet --no-verify -m "mine: apply upstream PR #$pr ($(git rev-parse --short "refs/mine/pr/$pr"))"
+  APPLIED="$APPLIED #$pr"
+done
+
+if ! git merge --quiet --no-ff --no-edit -m "mine: merge mine/features" origin/mine/features; then
+  git merge --abort || true
+  fail "mine/features conflicts with $TAG. Ask Claude to rebase it."
+fi
+
+echo "== install deps"
+vp i || fail "Dependency install failed"
+echo "== typecheck"
+vp run typecheck || fail "Typecheck failed on $TAG +$APPLIED + mine/features"
+echo "== build $VERSION"
+rm -rf release
+T3CODE_DESKTOP_VERSION="$VERSION" vp run dist:desktop:dmg:arm64 || fail "Desktop build failed"
+DMG=$(ls -t release/*.dmg 2>/dev/null | head -1)
+[ -n "$DMG" ] || fail "Build produced no DMG"
+
+MNT=$(mktemp -d)
+hdiutil attach -nobrowse -readonly -mountpoint "$MNT" "$DMG" >/dev/null || fail "Could not open DMG"
+SRC=$(ls -d "$MNT"/*.app | head -1)
+rm -rf "$STAGED"
+ditto "$SRC" "$STAGED"
+hdiutil detach "$MNT" >/dev/null || true
+rm -rf "$MNT" release
+
+git push --quiet --force origin mine/build || echo "(could not push mine/build; continuing)"
+printf '%s +%s + mine/features\n%s\n' "$TAG" "${APPLIED:- no PRs}" "$FINGERPRINT" > "$STATE/staged-build"
+rm -f "$STATE/last-error"
+echo "== staged $(head -1 "$STATE/staged-build")"
+
+if app_running; then
+  if [ -t 0 ] || [ -n "${MINE_NO_PROMPT:-}" ]; then
+    echo "T3 Code is running; the build is staged and installs at the next check after you quit it (or run '.mine/rebuild.sh --install')."
+  else
+    offer_restart
+  fi
+else
+  install_staged
+fi
+echo "== $(date) done"
