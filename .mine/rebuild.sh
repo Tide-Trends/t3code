@@ -79,6 +79,13 @@ offer_restart() {
 
 if [ "${1:-}" = "--install" ]; then install_staged; exit 0; fi
 
+# Builds take several minutes of full CPU: only build when plugged in (a manual --force still builds).
+if [ "${1:-}" != "--force" ] && ! pmset -g batt | grep -q "AC Power"; then
+  echo "== $(date) on battery; skipping. Will check again next run."
+  install_staged
+  exit 0
+fi
+
 cd "$REPO"
 echo "== $(date) rebuild start"
 git fetch --quiet origin

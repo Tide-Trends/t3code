@@ -9,6 +9,7 @@ This fork (`Tide-Trends/t3code`) builds a personal T3 Code that stays on the off
 
 `.mine/rebuild.sh` runs every 3 hours from launchd (`~/Library/LaunchAgents/dev.t3code-mine.rebuild.plist`):
 
+0. On battery it does nothing (except install an already-built app if T3 Code is closed); it only builds while plugged in. `--force` builds anyway.
 1. Fetches upstream and picks the newest `v*-nightly.*` tag.
 2. Skips work if the tag, the PRs' heads and `mine/features` haven't changed since the last build.
 3. Creates `mine/build` from the tag, applies each PR's diff (PRs already merged into the tag are skipped), then merges `mine/features`.
