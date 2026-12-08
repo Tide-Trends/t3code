@@ -18,7 +18,6 @@ STAGED="$STATE/staged/$APP_NAME.app"
 UPSTREAM_REPO="pingdotgg/t3code"
 
 export PATH="$HOME/.local/share/vite-plus/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
-[ -f "$HOME/.config/vite-plus/env" ] && . "$HOME/.config/vite-plus/env"
 export GIT_TERMINAL_PROMPT=0
 
 mkdir -p "$STATE/staged" "$LOGDIR"
