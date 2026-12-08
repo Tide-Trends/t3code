@@ -37,7 +37,8 @@ fi
 echo $$ > "$LOCK/pid"
 trap 'rm -rf "$LOCK"' EXIT
 
-app_running() { pgrep -f "/Applications/$APP_NAME.app/Contents/MacOS/" >/dev/null 2>&1; }
+# Fixed-string match: the app name contains regex characters like "(".
+app_running() { ps -axo command= | grep -F "$APP/Contents/MacOS/" | grep -vq -F "grep"; }
 
 install_staged() {
   [ -d "$STAGED" ] || { echo "Nothing staged."; return 0; }
