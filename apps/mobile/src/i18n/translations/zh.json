@@ -12969,5 +12969,15 @@
   "8b02d3cdb4d6ac64": "请在那里启动 T3 Code，然后重新连接，即可无需配对码直接关联。",
   "c582e63ceef6b938": "门控脚本（可选）",
   "88ce790ab2ad728f": "在每次计划运行前执行。仅当它以 0 退出时才启动代理。",
-  "b751a2090c6d9411": "在每次计划运行前执行。仅当它以 0 退出时才启动代理。"
+  "b751a2090c6d9411": "在每次计划运行前执行。仅当它以 0 退出时才启动代理。",
+  "84b62d969ad8102a": [["count", "plural", {"other": ["已使用计算机控制 ", ["count"], " 次"]}]],
+  "3367ba3a1439e17b": [["count", "plural", {"other": ["尝试使用计算机控制 ", ["count"], " 次"]}]],
+  "7c15ab8d94cfc3a4": [["status", "select", {"completed": "已检查计算机访问权限", "declined": "已拒绝检查计算机访问权限", "failed": "检查计算机访问权限失败", "inProgress": "正在检查计算机访问权限", "other": "正在检查计算机访问权限", "stopped": "已停止检查计算机访问权限"}]],
+  "348578075e2aa888": [["status", "select", {"completed": "已读取 Mac 应用", "declined": "已拒绝读取 Mac 应用", "failed": "读取 Mac 应用失败", "inProgress": "正在读取 Mac 应用", "other": "正在读取 Mac 应用", "stopped": "已停止读取 Mac 应用"}]],
+  "cf3f7996960323b8": [["status", "select", {"completed": "已使用 Mac 应用", "declined": "已拒绝使用 Mac 应用", "failed": "使用 Mac 应用失败", "inProgress": "正在使用 Mac 应用", "other": "正在使用 Mac 应用", "stopped": "已停止使用 Mac 应用"}]],
+  "47f8ef2adb6f9c6d": [["status", "select", {"completed": "已打开 Mac 应用", "declined": "已拒绝打开 Mac 应用", "failed": "打开 Mac 应用失败", "inProgress": "正在打开 Mac 应用", "other": "正在打开 Mac 应用", "stopped": "已停止打开 Mac 应用"}]],
+  "9cf28c0eb4d87302": "检查计算机访问权限",
+  "bda9f19d146fc4d1": "读取 Mac 应用",
+  "e59697563e24bb0f": "使用 Mac 应用",
+  "d1f938fc0cedf9ae": "打开 Mac 应用"
 }
