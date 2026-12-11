@@ -368,6 +368,11 @@ function getAutoUpdateDisabledReason(args: {
   if (args.policy.mode === "off") {
     return args.policy.message ?? "Updates are turned off on this machine.";
   }
+  // Tide-Trends/t3code: this build is rebuilt locally on every upstream nightly by
+  // .mine/rebuild.sh, so the official updater must not replace it.
+  if (args.isPackaged && !args.isDevelopment) {
+    return "This is your own build. It updates itself from each new nightly via .mine/rebuild.sh.";
+  }
   if (!args.hasUpdateFeedConfig) {
     return "Automatic updates are not available because no update feed is configured.";
   }
