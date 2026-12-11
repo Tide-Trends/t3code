@@ -265,7 +265,7 @@ export T3CODE_RELAY_URL="$(env_example T3CODE_RELAY_URL)"
 echo "== install deps"
 vp i || fail "Dependency install failed"
 echo "== typecheck"
-vp run typecheck || fail "Typecheck failed on $TAG +$APPLIED + mine/features"
+vp exec effect-tsgo vp check --no-lint --no-fmt || fail "Typecheck failed on $TAG +$APPLIED + mine/features"
 echo "== build $VERSION"
 rm -rf release
 T3CODE_DESKTOP_VERSION="$VERSION" vp run dist:desktop:dmg:arm64 || fail "Desktop build failed"
