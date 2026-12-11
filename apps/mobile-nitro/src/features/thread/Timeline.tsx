@@ -195,6 +195,7 @@ const ACTIVITY_SYMBOL: Record<ThreadFeedActivity["icon"], string> = {
 
 const SUMMARY_TOOL_SYMBOL = {
   browser: "safari",
+  computer: "browser.app",
   device: "iphone",
   "pull-request": "arrow.triangle.pull",
   "t3-code": "sparkles",
@@ -218,6 +219,8 @@ function summarySymbol(kind: ToolGroupSummaryKind): string {
       return "bubble.left";
     case "command":
       return "terminal";
+    case "computer":
+      return "browser.app";
     case "device":
       return "iphone";
     case "browser":
@@ -1139,7 +1142,12 @@ const WorkRow = memo(function WorkRow(props: {
     (row.icon === "alert" || row.icon === "warning");
   const failed = row.status === "failure";
   const toolIcon = tool?.icon;
-  const icon = item.type === "reasoning" ? "brain" : (toolIcon ?? ACTIVITY_SYMBOL[row.icon]);
+  const icon =
+    item.type === "reasoning"
+      ? "brain"
+      : toolIcon
+        ? SUMMARY_TOOL_SYMBOL[toolIcon]
+        : ACTIVITY_SYMBOL[row.icon];
   const tone = usageLimit ? theme.warningForeground : destructive ? theme.closed : undefined;
   // A sign-in notice opens its sheet instead; signed in or turned off, it is an ordinary row again.
   const opensMcpSignIn = mcpSignIn !== null && !mcpSignIn.signedIn && !mcpSignIn.turnedOff;
