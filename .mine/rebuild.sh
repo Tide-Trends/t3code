@@ -35,7 +35,15 @@ if ! mkdir "$LOCK" 2>/dev/null; then
   rm -rf "$LOCK"; mkdir "$LOCK"
 fi
 echo $$ > "$LOCK/pid"
-trap 'rm -rf "$LOCK"' EXIT
+cleanup() {
+  rm -rf "$LOCK"
+  # Never leave the repo on a branch without .mine/rebuild.sh (otherwise launchd fails on every future run).
+  if [ -d "$REPO/.git" ] && [ ! -f "$REPO/.mine/rebuild.sh" ]; then
+    git -C "$REPO" reset --quiet --hard || true
+    git -C "$REPO" checkout --quiet -f mine/features || true
+  fi
+}
+trap cleanup EXIT
 
 # Fixed-string match: the app name contains regex characters like "(".
 app_running() { ps -axo command= | grep -F "$APP/Contents/MacOS/" | grep -vq -F "grep"; }
@@ -89,11 +97,10 @@ fi
 cd "$REPO"
 echo "== $(date) rebuild start"
 git fetch --quiet origin
-git fetch --quiet --tags upstream
-git fetch --quiet upstream main
 
-TAG=$(git tag -l 'v*-nightly.*' --sort=-creatordate | head -1)
+TAG=$(git ls-remote --tags --refs upstream 'v*-nightly.*' | awk -F/ '{print $NF}' | python3 -c 'import sys, re; tags=[l.strip() for l in sys.stdin if l.strip()]; print(max(tags, key=lambda t: [int(x) for x in re.findall(r"\d+", t)])) if tags else None')
 [ -n "$TAG" ] || fail "No upstream nightly tag found"
+git fetch --quiet --no-tags upstream main "refs/tags/$TAG:refs/tags/$TAG"
 VERSION="${TAG#v}"
 FEATURES_SHA=$(git rev-parse origin/mine/features)
 
@@ -102,7 +109,8 @@ PRS=$(git show origin/mine/features:.mine/prs.txt | sed 's/#.*//' | tr -s ' \t' 
 PR_STATE=""
 for pr in $PRS; do
   head=$(gh pr view "$pr" -R "$UPSTREAM_REPO" --json headRefOid --jq .headRefOid) || fail "Could not read PR #$pr"
-  PR_STATE="$PR_STATE $pr@$head"
+  refreshed=$(git rev-parse --verify --quiet "origin/mine/pr-$pr" || true)
+  PR_STATE="$PR_STATE $pr@$head${refreshed:+/refreshed@$refreshed}"
 done
 FINGERPRINT="$TAG features@$FEATURES_SHA$PR_STATE"
 echo "Inputs: $FINGERPRINT"
@@ -112,6 +120,84 @@ if [ "${1:-}" != "--force" ] && { [ "$FINGERPRINT" = "$(sed -n 2p "$STATE/instal
   install_staged
   exit 0
 fi
+
+# Auto-merge trivial conflicts when ONLY flat i18n translation JSON catalogs conflict.
+resolve_i18n_only_conflicts() {
+  local base_ref="$1"
+  local theirs_ref="$2"
+  local conflicts
+  conflicts=$(git diff --name-only --diff-filter=U)
+  [ -n "$conflicts" ] || return 0
+  if echo "$conflicts" | grep -qvE '/i18n/translations/[^/]+\.json$'; then
+    return 1
+  fi
+  python3 - "$REPO" "$base_ref" "$theirs_ref" <<'PY'
+import json, subprocess, sys
+
+repo, base_ref, theirs_ref = sys.argv[1:4]
+files = subprocess.check_output(["git", "-C", repo, "diff", "--name-only", "--diff-filter=U"], text=True).splitlines()
+for f in files:
+    base_d = json.loads(subprocess.check_output(["git", "-C", repo, "show", f"{base_ref}:{f}"], text=True))
+    ours_raw = subprocess.check_output(["git", "-C", repo, "show", f"HEAD:{f}"], text=True)
+    ours_d = json.loads(ours_raw)
+    theirs_d = json.loads(subprocess.check_output(["git", "-C", repo, "show", f"{theirs_ref}:{f}"], text=True))
+    added, updated = {}, {}
+    for k, v in theirs_d.items():
+        if k not in base_d or base_d[k] != v:
+            if k in ours_d:
+                if ours_d[k] != v:
+                    updated[k] = v
+            else:
+                added[k] = v
+    lines = ours_raw.splitlines()
+    new_lines = []
+    for line in lines:
+        if line.startswith('  "') and '": ' in line:
+            key = json.loads(line[2:].split('": ', 1)[0] + '"')
+            if key in updated:
+                comma = "," if line.rstrip().endswith(",") else ""
+                val_s = json.dumps(updated[key], ensure_ascii=False)
+                new_lines.append(f'  {json.dumps(key, ensure_ascii=False)}: {val_s}{comma}')
+                continue
+        new_lines.append(line)
+    if added:
+        close_idx = len(new_lines) - 1
+        while close_idx >= 0 and new_lines[close_idx].strip() != "}":
+            close_idx -= 1
+        prev_idx = close_idx - 1
+        while prev_idx >= 0 and not new_lines[prev_idx].strip():
+            prev_idx -= 1
+        if prev_idx >= 0 and not new_lines[prev_idx].rstrip().endswith(","):
+            new_lines[prev_idx] = new_lines[prev_idx].rstrip() + ","
+        items = list(added.items())
+        insert_lines = [
+            f'  {json.dumps(k, ensure_ascii=False)}: {json.dumps(v, ensure_ascii=False)}{"," if i < len(items) - 1 else ""}'
+            for i, (k, v) in enumerate(items)
+        ]
+        new_lines = new_lines[:close_idx] + insert_lines + new_lines[close_idx:]
+    result = "\n".join(new_lines) + "\n"
+    assert len(json.loads(result)) == len(ours_d) + len(added), f"Key count mismatch in {f}"
+    with open(f"{repo}/{f}", "w", encoding="utf-8") as fp:
+        fp.write(result)
+    subprocess.check_call(["git", "-C", repo, "add", f])
+PY
+}
+
+apply_pr_ref() {
+  local pr="$1"
+  local ref="$2"
+  local base
+  base=$(git merge-base "$ref" upstream/main)
+  git diff --binary "$base" "$ref" > "$STATE/pr-$pr.patch"
+  if git apply --3way --index "$STATE/pr-$pr.patch"; then
+    return 0
+  fi
+  if resolve_i18n_only_conflicts "$base" "$ref"; then
+    echo "Auto-merged i18n translation conflicts for PR #$pr ($ref)."
+    return 0
+  fi
+  return 1
+}
 
 # Fresh build branch: nightly tag -> PRs -> your features.
 git reset --quiet --hard
@@ -126,21 +212,30 @@ for pr in $PRS; do
     echo "PR #$pr is already in $TAG; skipping (you can remove it from prs.txt)."
     continue
   fi
-  git fetch --quiet upstream "pull/$pr/head:refs/mine/pr/$pr" --force
-  base=$(git merge-base "refs/mine/pr/$pr" upstream/main)
-  git diff --binary "$base" "refs/mine/pr/$pr" > "$STATE/pr-$pr.patch"
-  if ! git apply --3way --index "$STATE/pr-$pr.patch"; then
-    git status --short | grep -E '^(UU|AA|DU|UD) ' || true
+  git fetch --quiet --no-tags upstream "pull/$pr/head:refs/mine/pr/$pr" --force
+  used_ref="refs/mine/pr/$pr"
+  if ! apply_pr_ref "$pr" "$used_ref"; then
     git reset --quiet --hard
-    fail "PR #$pr no longer applies cleanly on $TAG (conflict). Ask Claude to refresh it."
+    if git rev-parse --verify --quiet "origin/mine/pr-$pr" >/dev/null; then
+      echo "Upstream PR #$pr conflicted on $TAG; trying refreshed branch origin/mine/pr-$pr..."
+      used_ref="origin/mine/pr-$pr"
+      if ! apply_pr_ref "$pr" "$used_ref"; then
+        git status --short | grep -E '^(UU|AA|DU|UD) ' || true
+        git reset --quiet --hard
+        fail "PR #$pr (and refreshed origin/mine/pr-$pr) no longer applies cleanly on $TAG."
+      fi
+    else
+      git status --short | grep -E '^(UU|AA|DU|UD) ' || true
+      fail "PR #$pr no longer applies cleanly on $TAG (conflict). Refresh it onto $TAG."
+    fi
   fi
-  git commit --quiet --no-verify -m "mine: apply upstream PR #$pr ($(git rev-parse --short "refs/mine/pr/$pr"))"
+  git commit --quiet --no-verify -m "mine: apply upstream PR #$pr ($(git rev-parse --short "$used_ref"))"
   APPLIED="$APPLIED #$pr"
 done
 
 if ! git merge --quiet --no-ff --no-edit -m "mine: merge mine/features" origin/mine/features; then
   git merge --abort || true
-  fail "mine/features conflicts with $TAG. Ask Claude to rebase it."
+  fail "mine/features conflicts with $TAG. Rebase mine/features onto $TAG."
 fi
 
 for patch in .mine/patches/*.patch; do
@@ -157,6 +252,15 @@ for patch in .mine/patches/*.patch; do
   fi
   git commit --quiet --no-verify -m "mine: apply patch $name"
 done
+
+# Bake in official T3 Connect public identifiers from .env.example (Clerk + relay), matching
+# .github/workflows/release.yml so remote environments work via T3 Connect.
+env_example() { sed -n "s|^$1=||p" .env.example | head -1; }
+export T3CODE_CLERK_PUBLISHABLE_KEY="$(env_example T3CODE_CLERK_PUBLISHABLE_KEY)"
+export T3CODE_CLERK_JWT_TEMPLATE="$(env_example T3CODE_CLERK_JWT_TEMPLATE)"
+export T3CODE_CLERK_CLI_OAUTH_CLIENT_ID="$(env_example T3CODE_CLERK_CLI_OAUTH_CLIENT_ID)"
+export T3CODE_RELAY_URL="$(env_example T3CODE_RELAY_URL)"
+[ -n "$T3CODE_CLERK_PUBLISHABLE_KEY" ] && [ -n "$T3CODE_CLERK_JWT_TEMPLATE" ] && [ -n "$T3CODE_CLERK_CLI_OAUTH_CLIENT_ID" ] && [ -n "$T3CODE_RELAY_URL" ] || fail "Missing T3 Connect public config in .env.example"
 
 echo "== install deps"
 vp i || fail "Dependency install failed"
