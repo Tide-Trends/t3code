@@ -18,7 +18,7 @@ This fork (`Tide-Trends/t3code`) builds a personal T3 Code that stays on the off
 5. Stages the app. If T3 Code is closed it installs right away; if it's open you're asked whether to restart now or later.
 6. Pushes `mine/build` to the fork for reference.
 
-The build is installed over `/Applications/T3 Code (Nightly).app`, so it shares your threads, settings and sign-in. The official signed app is kept once at `~/Applications/T3 Code (Nightly) (official backup).app`. The built-in updater is turned off in this build (see `apps/desktop/src/updates/DesktopUpdates.ts`), because this script is now the updater.
+The build is installed over `/Applications/T3 Code (Nightly).app`, so it shares your threads, settings and sign-in. The official signed app is kept once at `~/Applications/T3 Code (Nightly) (official backup).app`. Updates still show up in T3 Code's native sidebar Update button, Settings → Updates, and **T3 Code → Check for Updates…** menu (via `app-update.yml` pointing at `pingdotgg/t3code`), while `apps/desktop/src/electron/mineForkUpdater.ts` routes Download and Restart to `.mine/rebuild.sh` so updates rebuild your fork instead of overwriting it with the official app.
 
 ## Everyday use
 

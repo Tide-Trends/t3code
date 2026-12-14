@@ -1,9 +1,11 @@
 #!/bin/bash
 # Rebuild "your own" T3 Code: newest upstream nightly + PRs in .mine/prs.txt + branch mine/features.
 #
-#   .mine/rebuild.sh            build if anything changed, then offer to install
-#   .mine/rebuild.sh --force    rebuild even if nothing changed
-#   .mine/rebuild.sh --install  only install an already-built (staged) app, if T3 Code isn't running
+#   .mine/rebuild.sh                          build if anything changed (on AC power), stage/install
+#   .mine/rebuild.sh --force                  rebuild even if nothing changed or on battery
+#   .mine/rebuild.sh --stage-only             build if needed (even on battery) and stage for in-app restart
+#   .mine/rebuild.sh --install                only install an already-built (staged) app, if T3 Code isn't running
+#   .mine/rebuild.sh --install-after-exit PID wait for PID + app to exit, install staged app, and relaunch
 #
 # Runs every few hours from launchd (see .mine/README.md). Logs: ~/Library/Logs/t3code-mine/
 set -euo pipefail
@@ -28,10 +30,35 @@ ls -1t "$LOGDIR"/rebuild-*.log 2>/dev/null | tail -n +31 | xargs -I{} rm -f "{}"
 notify() { osascript -e "display notification \"$2\" with title \"$1\"" >/dev/null 2>&1 || true; }
 fail() { echo "FAILED: $*"; notify "T3 Code (Mine) build failed" "$*"; echo "$*" > "$STATE/last-error"; exit 1; }
 
+MODE="${1:-}"
+WAIT_PID="${2:-}"
+FORCE=0
+STAGE_ONLY=0
+case "$MODE" in
+  --force) FORCE=1 ;;
+  --stage-only) STAGE_ONLY=1 ;;
+  --install|--install-after-exit|"") ;;
+  *) echo "Unknown option: $MODE"; exit 2 ;;
+esac
+
 # One run at a time.
 LOCK="$STATE/lock"
 if ! mkdir "$LOCK" 2>/dev/null; then
-  if [ -f "$LOCK/pid" ] && kill -0 "$(cat "$LOCK/pid")" 2>/dev/null; then echo "Another rebuild is running."; exit 0; fi
+  if [ -f "$LOCK/pid" ] && kill -0 "$(cat "$LOCK/pid")" 2>/dev/null; then
+    OTHER_PID=$(cat "$LOCK/pid")
+    if [ "$STAGE_ONLY" = "1" ]; then
+      echo "Waiting for running rebuild (pid $OTHER_PID) to finish..."
+      while kill -0 "$OTHER_PID" 2>/dev/null; do sleep 2; done
+      if [ -d "$STAGED" ] && [ -f "$STATE/staged-build" ]; then
+        echo "== staged $(head -1 "$STATE/staged-build")"
+        exit 0
+      fi
+      [ -f "$STATE/last-error" ] && fail "$(cat "$STATE/last-error")"
+      fail "Previous rebuild finished without staging an app."
+    fi
+    echo "Another rebuild is running."
+    exit 0
+  fi
   rm -rf "$LOCK"; mkdir "$LOCK"
 fi
 echo $$ > "$LOCK/pid"
@@ -85,10 +112,27 @@ offer_restart() {
   fi
 }
 
-if [ "${1:-}" = "--install" ]; then install_staged; exit 0; fi
+if [ "$MODE" = "--install" ]; then install_staged; exit 0; fi
 
-# Builds take several minutes of full CPU: only build when plugged in (a manual --force still builds).
-if [ "${1:-}" != "--force" ] && ! pmset -g batt | grep -q "AC Power"; then
+if [ "$MODE" = "--install-after-exit" ]; then
+  for _ in $(seq 1 60); do
+    if [ -n "$WAIT_PID" ] && kill -0 "$WAIT_PID" 2>/dev/null; then
+      sleep 1
+      continue
+    fi
+    app_running || break
+    sleep 1
+  done
+  app_running && fail "T3 Code did not quit in time; leaving build staged."
+  install_staged
+  if [ "${MINE_RELAUNCH:-1}" = "1" ]; then
+    open "$APP"
+  fi
+  exit 0
+fi
+
+# Builds take several minutes of full CPU: only build when plugged in (manual --force / in-app --stage-only still build).
+if [ "$FORCE" != "1" ] && [ "$STAGE_ONLY" != "1" ] && ! pmset -g batt | grep -q "AC Power"; then
   echo "== $(date) on battery; skipping. Will check again next run."
   install_staged
   exit 0
@@ -115,10 +159,17 @@ done
 FINGERPRINT="$TAG features@$FEATURES_SHA$PR_STATE"
 echo "Inputs: $FINGERPRINT"
 
-if [ "${1:-}" != "--force" ] && { [ "$FINGERPRINT" = "$(sed -n 2p "$STATE/installed-build" 2>/dev/null)" ] || [ "$FINGERPRINT" = "$(sed -n 2p "$STATE/staged-build" 2>/dev/null)" ]; }; then
-  echo "Nothing changed since the last build."
-  install_staged
-  exit 0
+if [ "$FORCE" != "1" ]; then
+  if [ "$STAGE_ONLY" = "1" ] && [ -d "$STAGED" ] && [ "$FINGERPRINT" = "$(sed -n 2p "$STATE/staged-build" 2>/dev/null)" ]; then
+    echo "Latest build is already staged."
+    echo "== staged $(head -1 "$STATE/staged-build")"
+    exit 0
+  fi
+  if [ "$STAGE_ONLY" != "1" ] && { [ "$FINGERPRINT" = "$(sed -n 2p "$STATE/installed-build" 2>/dev/null)" ] || [ "$FINGERPRINT" = "$(sed -n 2p "$STATE/staged-build" 2>/dev/null)" ]; }; then
+    echo "Nothing changed since the last build."
+    install_staged
+    exit 0
+  fi
 fi
 
 # Auto-merge trivial conflicts when ONLY flat i18n translation JSON catalogs conflict.
@@ -253,13 +304,15 @@ for patch in .mine/patches/*.patch; do
   git commit --quiet --no-verify -m "mine: apply patch $name"
 done
 
-# Bake in official T3 Connect public identifiers from .env.example (Clerk + relay), matching
-# .github/workflows/release.yml so remote environments work via T3 Connect.
+# Bake in official T3 Connect public identifiers from .env.example (Clerk + relay) and the official
+# update feed (app-update.yml) so T3 Connect works and new nightlies show up in T3 Code's native
+# Update menu / sidebar Update button (while ElectronUpdater routes downloads/installs through us).
 env_example() { sed -n "s|^$1=||p" .env.example | head -1; }
 export T3CODE_CLERK_PUBLISHABLE_KEY="$(env_example T3CODE_CLERK_PUBLISHABLE_KEY)"
 export T3CODE_CLERK_JWT_TEMPLATE="$(env_example T3CODE_CLERK_JWT_TEMPLATE)"
 export T3CODE_CLERK_CLI_OAUTH_CLIENT_ID="$(env_example T3CODE_CLERK_CLI_OAUTH_CLIENT_ID)"
 export T3CODE_RELAY_URL="$(env_example T3CODE_RELAY_URL)"
+export T3CODE_DESKTOP_UPDATE_REPOSITORY="$UPSTREAM_REPO"
 [ -n "$T3CODE_CLERK_PUBLISHABLE_KEY" ] && [ -n "$T3CODE_CLERK_JWT_TEMPLATE" ] && [ -n "$T3CODE_CLERK_CLI_OAUTH_CLIENT_ID" ] && [ -n "$T3CODE_RELAY_URL" ] || fail "Missing T3 Connect public config in .env.example"
 
 echo "== install deps"
@@ -285,12 +338,10 @@ printf '%s +%s + mine/features\n%s\n' "$TAG" "${APPLIED:- no PRs}" "$FINGERPRINT
 rm -f "$STATE/last-error"
 echo "== staged $(head -1 "$STATE/staged-build")"
 
-if app_running; then
-  if [ -t 0 ] || [ -n "${MINE_NO_PROMPT:-}" ]; then
-    echo "T3 Code is running; the build is staged and installs at the next check after you quit it (or run '.mine/rebuild.sh --install')."
-  else
-    offer_restart
-  fi
+if [ "$STAGE_ONLY" = "1" ]; then
+  echo "Staged for in-app restart."
+elif app_running; then
+  echo "T3 Code is running; the build is staged and ready to install from T3 Code's Update menu (or '.mine/rebuild.sh --install')."
 else
   install_staged
 fi
