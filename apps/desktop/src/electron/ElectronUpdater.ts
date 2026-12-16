@@ -271,6 +271,7 @@ const prepareInstall = (() => {
   // Timing out a caller cannot cancel Squirrel. Even a replacement ZIP must wait its turn.
   return Effect.fn("ElectronUpdater.prepareInstall")(
     function* () {
+      if (isMineForkUpdaterActive(autoUpdater)) return;
       if (!(autoUpdater instanceof MacUpdater)) return;
       if (!current && inFlight) yield* Deferred.await(inFlight).pipe(Effect.ignore);
       yield* Deferred.await(current ?? start());
