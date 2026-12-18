@@ -19,7 +19,7 @@ BACKUP="$HOME/Applications/$APP_NAME (official backup).app"
 STAGED="$STATE/staged/$APP_NAME.app"
 UPSTREAM_REPO="pingdotgg/t3code"
 
-export PATH="$HOME/.local/share/vite-plus/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
+export PATH="$HOME/.local/bin:$HOME/.local/share/vite-plus/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
 export GIT_TERMINAL_PROMPT=0
 
 mkdir -p "$STATE/staged" "$LOGDIR"
@@ -27,8 +27,35 @@ LOG="$LOGDIR/rebuild-$(date +%Y%m%d-%H%M%S).log"
 exec > >(tee -a "$LOG") 2>&1
 ls -1t "$LOGDIR"/rebuild-*.log 2>/dev/null | tail -n +31 | xargs -I{} rm -f "{}"
 
+FINGERPRINT=""
 notify() { osascript -e "display notification \"$2\" with title \"$1\"" >/dev/null 2>&1 || true; }
-fail() { echo "FAILED: $*"; notify "T3 Code (Mine) build failed" "$*"; echo "$*" > "$STATE/last-error"; exit 1; }
+fail() {
+  echo "FAILED: $*"
+  notify "T3 Code (Mine) build failed" "$*"
+  echo "$*" > "$STATE/last-error"
+  if [ -n "$FINGERPRINT" ]; then
+    printf '%s\n%s\n' "$FINGERPRINT" "$(date +%s)" > "$STATE/last-failed-fingerprint"
+  fi
+  exit 1
+}
+
+retry_cmd() {
+  local attempts="$1"
+  local delay="$2"
+  shift 2
+  local i=1
+  while true; do
+    if "$@"; then
+      return 0
+    fi
+    if [ "$i" -ge "$attempts" ]; then
+      return 1
+    fi
+    echo "Command failed (attempt $i/$attempts), retrying in ${delay}s: $*"
+    sleep "$delay"
+    i=$((i + 1))
+  done
+}
 
 MODE="${1:-}"
 WAIT_PID="${2:-}"
@@ -140,11 +167,11 @@ fi
 
 cd "$REPO"
 echo "== $(date) rebuild start"
-git fetch --quiet origin
+retry_cmd 3 3 git fetch --quiet origin || fail "Could not fetch origin"
 
-TAG=$(git ls-remote --tags --refs upstream 'v*-nightly.*' | awk -F/ '{print $NF}' | python3 -c 'import sys, re; tags=[l.strip() for l in sys.stdin if l.strip()]; print(max(tags, key=lambda t: [int(x) for x in re.findall(r"\d+", t)])) if tags else None')
+TAG=$(retry_cmd 3 3 git ls-remote --tags --refs upstream 'v*-nightly.*' | awk -F/ '{print $NF}' | python3 -c 'import sys, re; tags=[l.strip() for l in sys.stdin if l.strip()]; print(max(tags, key=lambda t: [int(x) for x in re.findall(r"\d+", t)])) if tags else None')
 [ -n "$TAG" ] || fail "No upstream nightly tag found"
-git fetch --quiet --no-tags upstream main "refs/tags/$TAG:refs/tags/$TAG"
+retry_cmd 3 3 git fetch --quiet --no-tags upstream main "refs/tags/$TAG:refs/tags/$TAG" || fail "Could not fetch upstream $TAG"
 VERSION="${TAG#v}"
 FEATURES_SHA=$(git rev-parse origin/mine/features)
 
@@ -152,7 +179,7 @@ FEATURES_SHA=$(git rev-parse origin/mine/features)
 PRS=$(git show origin/mine/features:.mine/prs.txt | sed 's/#.*//' | tr -s ' \t' '\n' | grep -E '^[0-9]+$' || true)
 PR_STATE=""
 for pr in $PRS; do
-  head=$(gh pr view "$pr" -R "$UPSTREAM_REPO" --json headRefOid --jq .headRefOid) || fail "Could not read PR #$pr"
+  head=$(retry_cmd 3 3 gh pr view "$pr" -R "$UPSTREAM_REPO" --json headRefOid --jq .headRefOid) || fail "Could not read PR #$pr"
   refreshed=$(git rev-parse --verify --quiet "origin/mine/pr-$pr" || true)
   PR_STATE="$PR_STATE $pr@$head${refreshed:+/refreshed@$refreshed}"
 done
@@ -170,23 +197,38 @@ if [ "$FORCE" != "1" ]; then
     install_staged
     exit 0
   fi
+  if [ "$STAGE_ONLY" != "1" ] && [ "$FINGERPRINT" = "$(sed -n 1p "$STATE/last-failed-fingerprint" 2>/dev/null)" ]; then
+    echo "Skipping background rebuild: this exact input set already failed. Waiting for a new nightly/branch or --force."
+    exit 0
+  fi
 fi
 
-# Auto-merge trivial conflicts when ONLY flat i18n translation JSON catalogs conflict.
-resolve_i18n_only_conflicts() {
+# Always auto-merge trivial conflicts (flat i18n JSON catalogs + pnpm-lock.yaml).
+# Returns 0 only if zero unmerged files remain afterwards.
+resolve_trivial_conflicts() {
   local base_ref="$1"
   local theirs_ref="$2"
   local conflicts
   conflicts=$(git diff --name-only --diff-filter=U)
-  [ -n "$conflicts" ] || return 0
-  if echo "$conflicts" | grep -qvE '/i18n/translations/[^/]+\.json$'; then
-    return 1
+  [ -n "$conflicts" ] || return 1
+
+  if echo "$conflicts" | grep -qx 'pnpm-lock.yaml'; then
+    git checkout --ours -- pnpm-lock.yaml
+    git add pnpm-lock.yaml
+    echo "Auto-resolved pnpm-lock.yaml conflict (vp i will reconcile)."
   fi
-  python3 - "$REPO" "$base_ref" "$theirs_ref" <<'PY'
+
+  local i18n_conflicts
+  i18n_conflicts=$(git diff --name-only --diff-filter=U | grep -E '/i18n/translations/[^/]+\.json$' || true)
+  if [ -n "$i18n_conflicts" ] && [ -n "$base_ref" ] && [ -n "$theirs_ref" ]; then
+    python3 - "$REPO" "$base_ref" "$theirs_ref" <<'PY'
 import json, subprocess, sys
 
 repo, base_ref, theirs_ref = sys.argv[1:4]
-files = subprocess.check_output(["git", "-C", repo, "diff", "--name-only", "--diff-filter=U"], text=True).splitlines()
+files = [
+    f for f in subprocess.check_output(["git", "-C", repo, "diff", "--name-only", "--diff-filter=U"], text=True).splitlines()
+    if "/i18n/translations/" in f and f.endswith(".json")
+]
 for f in files:
     base_d = json.loads(subprocess.check_output(["git", "-C", repo, "show", f"{base_ref}:{f}"], text=True))
     ours_raw = subprocess.check_output(["git", "-C", repo, "show", f"HEAD:{f}"], text=True)
@@ -232,20 +274,170 @@ for f in files:
         fp.write(result)
     subprocess.check_call(["git", "-C", repo, "add", f])
 PY
+  fi
+
+  [ -z "$(git diff --name-only --diff-filter=U)" ]
+}
+
+find_codex_bin() {
+  if command -v codex >/dev/null 2>&1; then command -v codex; return 0; fi
+  local active
+  active=$(python3 -c 'import json, os; p=os.path.expanduser("~/.t3/tools/codex/active.json"); print(json.load(open(p)).get("version","")) if os.path.exists(p) else None' 2>/dev/null || true)
+  if [ -n "$active" ] && [ -x "$HOME/.t3/tools/codex/$active/bin/codex" ]; then
+    echo "$HOME/.t3/tools/codex/$active/bin/codex"; return 0
+  fi
+  ls -1t "$HOME"/.t3/tools/codex/*/bin/codex 2>/dev/null | head -1 || true
+}
+
+find_devin_bin() {
+  if command -v devin >/dev/null 2>&1; then command -v devin; return 0; fi
+  ls -1t "$HOME"/.t3/tools/devin/*/darwin-aarch64/bin/devin 2>/dev/null | head -1 || true
+}
+
+run_with_timeout() {
+  local seconds="$1"
+  shift
+  python3 -c '
+import subprocess, sys
+timeout = int(sys.argv[1])
+cmd = sys.argv[2:]
+try:
+    proc = subprocess.run(cmd, timeout=timeout)
+    sys.exit(proc.returncode)
+except subprocess.TimeoutExpired:
+    print(f"Auto-heal agent timed out after {timeout}s", file=sys.stderr)
+    sys.exit(124)
+' "$seconds" "$@"
+}
+
+has_conflict_markers() {
+  python3 - "$REPO" <<'PY'
+import os, subprocess, sys
+repo = sys.argv[1]
+files = subprocess.check_output(["git", "-C", repo, "diff", "--name-only", "HEAD"], text=True).splitlines()
+for f in files:
+    p = os.path.join(repo, f)
+    if not os.path.isfile(p):
+        continue
+    try:
+        with open(p, "r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                if line.startswith(("<<<<<<< ", ">>>>>>> ")):
+                    print(f"Conflict marker remains in {f}", file=sys.stderr)
+                    sys.exit(0)
+    except OSError:
+        pass
+sys.exit(1)
+PY
+}
+
+auto_heal_cooldown_active() {
+  [ "$FORCE" = "1" ] && return 1
+  local prev_fp prev_ts now
+  prev_fp=$(sed -n 1p "$STATE/last-failed-fingerprint" 2>/dev/null || true)
+  prev_ts=$(sed -n 2p "$STATE/last-failed-fingerprint" 2>/dev/null || true)
+  now=$(date +%s)
+  if [ "$prev_fp" = "$FINGERPRINT" ] && [[ "$prev_ts" =~ ^[0-9]+$ ]] && [ $((now - prev_ts)) -lt 1800 ]; then
+    echo "Skipping auto-heal: this exact input set already failed auto-heal within the last 30 minutes (use --force to retry)."
+    return 0
+  fi
+  return 1
+}
+
+run_auto_heal_agent() {
+  local prompt="$1"
+  local verify_mode="$2" # "conflicts" or "typecheck"
+  [ "${MINE_AUTO_RESOLVE:-1}" = "1" ] || return 1
+  auto_heal_cooldown_active && return 1
+
+  local codex_bin devin_bin claude_bin provider
+  codex_bin=$(find_codex_bin)
+  devin_bin=$(find_devin_bin)
+  claude_bin=$(command -v claude 2>/dev/null || true)
+
+  for provider in codex devin claude; do
+    case "$provider" in
+      codex)
+        [ -n "$codex_bin" ] || continue
+        echo "== auto-heal: trying codex ($codex_bin)"
+        printf '%s' "$prompt" | run_with_timeout 300 "$codex_bin" exec --ephemeral --skip-git-repo-check --sandbox workspace-write -C "$REPO" - || true
+        ;;
+      devin)
+        [ -n "$devin_bin" ] || continue
+        echo "== auto-heal: trying devin ($devin_bin)"
+        (cd "$REPO" && run_with_timeout 300 "$devin_bin" --permission-mode accept-edits -p "$prompt") || true
+        ;;
+      claude)
+        [ -n "$claude_bin" ] || continue
+        echo "== auto-heal: trying claude ($claude_bin)"
+        printf '%s' "$prompt" | run_with_timeout 300 "$claude_bin" -p --no-session-persistence --permission-mode acceptEdits --allowedTools "Read,Edit,Write,Glob,Grep,Bash(git *)" || true
+        ;;
+    esac
+
+    if [ "$verify_mode" = "conflicts" ]; then
+      if [ -z "$(git diff --name-only --diff-filter=U)" ] && ! has_conflict_markers; then
+        echo "== auto-heal ($provider): conflicts cleanly resolved"
+        return 0
+      fi
+      echo "== auto-heal ($provider): conflicts still unresolved; trying next provider if available"
+    elif [ "$verify_mode" = "typecheck" ]; then
+      if vp exec effect-tsgo vp check --no-lint --no-fmt; then
+        echo "== auto-heal ($provider): typecheck now passes"
+        return 0
+      fi
+      echo "== auto-heal ($provider): typecheck still failing; trying next provider if available"
+    fi
+  done
+  return 1
+}
+
+auto_resolve_conflicts() {
+  local context="$1"
+  local patch_file="${2:-}"
+  local remaining
+  remaining=$(git diff --name-only --diff-filter=U)
+  [ -n "$remaining" ] || return 1
+  echo "Remaining non-trivial conflicts while applying $context:"
+  echo "$remaining"
+
+  local prompt
+  prompt=$(cat <<EOF
+You are resolving git merge/apply conflicts in $REPO while applying $context.
+
+Remaining unmerged files:
+$remaining
+${patch_file:+
+The full patch being applied is at: $patch_file}
+
+Instructions:
+1. Inspect each unmerged file and its conflict markers (<<<<<<< / ======= / >>>>>>>).
+2. If upstream refactored or moved a function/type to another file (for example into packages/client-runtime), keep upstream's clean refactor in the original file AND port the PR/branch's intended behavior into the new location.
+3. Preserve BOTH upstream's latest changes and the PR/branch's functionality. Make minimal, surgical edits only.
+4. Stage every resolved or newly edited file with 'git add'. Do NOT run 'git commit', 'git push', or 'git reset'.
+5. Leave zero unmerged files ('git diff --name-only --diff-filter=U' must be empty) and zero conflict markers.
+EOF
+)
+  run_auto_heal_agent "$prompt" "conflicts"
 }
 
 apply_pr_ref() {
   local pr="$1"
   local ref="$2"
+  local allow_ai="${3:-0}"
   local base
   base=$(git merge-base "$ref" upstream/main)
   git diff --binary "$base" "$ref" > "$STATE/pr-$pr.patch"
   if git apply --3way --index "$STATE/pr-$pr.patch"; then
     return 0
   fi
-  if resolve_i18n_only_conflicts "$base" "$ref"; then
-    echo "Auto-merged i18n translation conflicts for PR #$pr ($ref)."
+  if resolve_trivial_conflicts "$base" "$ref"; then
+    echo "Auto-merged trivial conflicts (i18n/lockfile) for PR #$pr ($ref)."
     return 0
+  fi
+  if [ "$allow_ai" = "1" ]; then
+    if auto_resolve_conflicts "PR #$pr ($ref) onto $TAG" "$STATE/pr-$pr.patch"; then
+      return 0
+    fi
   fi
   return 1
 }
@@ -256,37 +448,60 @@ git clean -fdq -e node_modules -e .mine-local
 git checkout --quiet -B mine/build "$TAG"
 
 APPLIED=""
+HEALED_PR_SHAS=""
 for pr in $PRS; do
-  info=$(gh pr view "$pr" -R "$UPSTREAM_REPO" --json state,mergeCommit --jq '.state + " " + (.mergeCommit.oid // "")')
+  info=$(retry_cmd 3 3 gh pr view "$pr" -R "$UPSTREAM_REPO" --json state,mergeCommit --jq '.state + " " + (.mergeCommit.oid // "")') || fail "Could not read state of PR #$pr"
   st=${info%% *}; mc=${info#* }
   if [ "$st" = "MERGED" ] && [ -n "$mc" ] && git merge-base --is-ancestor "$mc" "$TAG" 2>/dev/null; then
     echo "PR #$pr is already in $TAG; skipping (you can remove it from prs.txt)."
     continue
   fi
-  git fetch --quiet --no-tags upstream "pull/$pr/head:refs/mine/pr/$pr" --force
+  retry_cmd 3 3 git fetch --quiet --no-tags upstream "pull/$pr/head:refs/mine/pr/$pr" --force || fail "Could not fetch PR #$pr"
   used_ref="refs/mine/pr/$pr"
-  if ! apply_pr_ref "$pr" "$used_ref"; then
+  pr_healed=0
+  if ! apply_pr_ref "$pr" "$used_ref" 0; then
     git reset --quiet --hard
     if git rev-parse --verify --quiet "origin/mine/pr-$pr" >/dev/null; then
       echo "Upstream PR #$pr conflicted on $TAG; trying refreshed branch origin/mine/pr-$pr..."
       used_ref="origin/mine/pr-$pr"
-      if ! apply_pr_ref "$pr" "$used_ref"; then
-        git status --short | grep -E '^(UU|AA|DU|UD) ' || true
-        git reset --quiet --hard
-        fail "PR #$pr (and refreshed origin/mine/pr-$pr) no longer applies cleanly on $TAG."
+      if ! apply_pr_ref "$pr" "$used_ref" 0; then
+        echo "Refreshed origin/mine/pr-$pr had non-trivial conflicts on $TAG; attempting automatic conflict resolution..."
+        if auto_resolve_conflicts "PR #$pr ($used_ref) onto $TAG" "$STATE/pr-$pr.patch"; then
+          pr_healed=1
+        else
+          git status --short | grep -E '^(UU|AA|DU|UD) ' || true
+          git reset --quiet --hard
+          fail "PR #$pr (and refreshed origin/mine/pr-$pr) no longer applies cleanly on $TAG."
+        fi
       fi
     else
-      git status --short | grep -E '^(UU|AA|DU|UD) ' || true
-      fail "PR #$pr no longer applies cleanly on $TAG (conflict). Refresh it onto $TAG."
+      echo "Upstream PR #$pr had non-trivial conflicts on $TAG; attempting automatic conflict resolution..."
+      if apply_pr_ref "$pr" "$used_ref" 1; then
+        pr_healed=1
+      else
+        git status --short | grep -E '^(UU|AA|DU|UD) ' || true
+        git reset --quiet --hard
+        fail "PR #$pr no longer applies cleanly on $TAG (conflict). Refresh it onto $TAG."
+      fi
     fi
   fi
-  git commit --quiet --no-verify -m "mine: apply upstream PR #$pr ($(git rev-parse --short "$used_ref"))"
+  upstream_short=$(git rev-parse --short "refs/mine/pr/$pr")
+  if [ "$pr_healed" = "1" ]; then
+    git commit --quiet --no-verify -m "mine: refresh PR #$pr ($upstream_short) onto $TAG"
+    HEALED_PR_SHAS="$HEALED_PR_SHAS $pr:$(git rev-parse HEAD)"
+  else
+    git commit --quiet --no-verify -m "mine: apply upstream PR #$pr ($(git rev-parse --short "$used_ref"))"
+  fi
   APPLIED="$APPLIED #$pr"
 done
 
 if ! git merge --quiet --no-ff --no-edit -m "mine: merge mine/features" origin/mine/features; then
-  git merge --abort || true
-  fail "mine/features conflicts with $TAG. Rebase mine/features onto $TAG."
+  if resolve_trivial_conflicts "$(git merge-base HEAD origin/mine/features)" "origin/mine/features" || auto_resolve_conflicts "mine/features merge onto $TAG"; then
+    git commit --quiet --no-verify --no-edit
+  else
+    git merge --abort || true
+    fail "mine/features conflicts with $TAG. Rebase mine/features onto $TAG."
+  fi
 fi
 
 for patch in .mine/patches/*.patch; do
@@ -297,9 +512,11 @@ for patch in .mine/patches/*.patch; do
     continue
   fi
   if ! git apply --3way --index "$patch"; then
-    git status --short | grep -E '^(UU|AA|DU|UD) ' || true
-    git reset --quiet --hard
-    fail "Patch $name no longer applies cleanly on $TAG +$APPLIED."
+    if ! auto_resolve_conflicts "local patch $name onto $TAG +$APPLIED" "$REPO/$patch"; then
+      git status --short | grep -E '^(UU|AA|DU|UD) ' || true
+      git reset --quiet --hard
+      fail "Patch $name no longer applies cleanly on $TAG +$APPLIED."
+    fi
   fi
   git commit --quiet --no-verify -m "mine: apply patch $name"
 done
@@ -318,7 +535,46 @@ export T3CODE_DESKTOP_UPDATE_REPOSITORY="$UPSTREAM_REPO"
 echo "== install deps"
 vp i || fail "Dependency install failed"
 echo "== typecheck"
-vp exec effect-tsgo vp check --no-lint --no-fmt || fail "Typecheck failed on $TAG +$APPLIED + mine/features"
+TYPECHECK_HEALED=0
+if ! typecheck_out=$(vp exec effect-tsgo vp check --no-lint --no-fmt 2>&1); then
+  echo "$typecheck_out"
+  echo "Typecheck failed; attempting automatic fix..."
+  tc_prompt=$(cat <<EOF
+You are fixing TypeScript typecheck errors in $REPO on $TAG +$APPLIED + mine/features.
+
+Typecheck output from 'vp exec effect-tsgo vp check --no-lint --no-fmt':
+$(printf '%s\n' "$typecheck_out" | tail -n 120)
+
+Instructions:
+1. Fix the type errors minimally while preserving both upstream $TAG behavior and the applied PRs ($APPLIED) / mine/features.
+2. Verify with 'vp exec effect-tsgo vp check --no-lint --no-fmt' that zero type errors remain.
+3. Stage all edited files with 'git add'. Do NOT run 'git commit', 'git push', or 'git reset'.
+EOF
+)
+  if run_auto_heal_agent "$tc_prompt" "typecheck"; then
+    git add -A
+    if ! git diff --cached --quiet; then
+      git commit --quiet --no-verify -m "mine: auto-fix typecheck on $TAG"
+    fi
+    TYPECHECK_HEALED=1
+  else
+    fail "Typecheck failed on $TAG +$APPLIED + mine/features"
+  fi
+fi
+
+# Persist any cleanly auto-refreshed PR branches back to origin so future nightlies apply cleanly without re-healing.
+if [ -n "$HEALED_PR_SHAS" ] && [ "$TYPECHECK_HEALED" = "0" ]; then
+  tag_commit=$(git rev-parse "$TAG^{commit}")
+  for entry in $HEALED_PR_SHAS; do
+    h_pr="${entry%%:*}"
+    h_sha="${entry#*:}"
+    if [ "$(git rev-parse "${h_sha}^")" = "$tag_commit" ]; then
+      echo "== persisting refreshed branch origin/mine/pr-$h_pr ($h_sha)"
+      git push --quiet --force origin "$h_sha:refs/heads/mine/pr-$h_pr" || echo "(could not push mine/pr-$h_pr; continuing)"
+    fi
+  done
+fi
+
 echo "== build $VERSION"
 rm -rf release
 T3CODE_DESKTOP_VERSION="$VERSION" vp run dist:desktop:dmg:arm64 || fail "Desktop build failed"
@@ -335,7 +591,7 @@ rm -rf "$MNT" release
 
 git push --quiet --force origin mine/build || echo "(could not push mine/build; continuing)"
 printf '%s +%s + mine/features\n%s\n' "$TAG" "${APPLIED:- no PRs}" "$FINGERPRINT" > "$STATE/staged-build"
-rm -f "$STATE/last-error"
+rm -f "$STATE/last-error" "$STATE/last-failed-fingerprint"
 echo "== staged $(head -1 "$STATE/staged-build")"
 
 if [ "$STAGE_ONLY" = "1" ]; then
