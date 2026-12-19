@@ -11,6 +11,14 @@ import * as Scope from "effect/Scope";
 import * as Electron from "electron";
 import { AppImageUpdater, autoUpdater, DebUpdater, MacUpdater } from "electron-updater";
 
+import {
+  downloadForkUpdate,
+  emitStagedForkUpdate,
+  findMatchingStagedForkUpdate,
+  isMineForkUpdaterActive,
+  quitAndInstallForkUpdate,
+} from "./mineForkUpdater.ts";
+
 type AutoUpdater = typeof autoUpdater;
 type SpawnLog = (cmd: string, args?: Array<string>, ...rest: Array<unknown>) => Promise<boolean>;
 
@@ -263,6 +271,7 @@ const prepareInstall = (() => {
   // Timing out a caller cannot cancel Squirrel. Even a replacement ZIP must wait its turn.
   return Effect.fn("ElectronUpdater.prepareInstall")(
     function* () {
+      if (isMineForkUpdaterActive(autoUpdater)) return;
       if (!(autoUpdater instanceof MacUpdater)) return;
       if (!current && inFlight) yield* Deferred.await(inFlight).pipe(Effect.ignore);
       yield* Deferred.await(current ?? start());
@@ -344,14 +353,33 @@ export const make = ElectronUpdater.of({
         }
       },
       catch: (cause) => new ElectronUpdaterCheckForUpdatesError({ channel, cause }),
-    }).pipe(Effect.asVoid);
+    }).pipe(
+      Effect.flatMap((result) => {
+        const staged = findMatchingStagedForkUpdate(autoUpdater, result);
+        if (!staged) return Effect.void;
+        // Let handleUpdateAvailable finish applying release notes before advancing to downloaded.
+        return Effect.sleep("50 millis").pipe(
+          Effect.andThen(
+            Effect.sync(() => {
+              emitStagedForkUpdate(autoUpdater, staged);
+            }),
+          ),
+        );
+      }),
+    );
   }),
   downloadUpdate: Effect.suspend(() => {
     const channel = autoUpdater.channel;
     return Effect.tryPromise({
-      try: () => autoUpdater.downloadUpdate(),
+      try: async () => {
+        if (isMineForkUpdaterActive(autoUpdater)) {
+          await downloadForkUpdate(autoUpdater);
+        } else {
+          await autoUpdater.downloadUpdate();
+        }
+      },
       catch: (cause) => new ElectronUpdaterDownloadUpdateError({ channel, cause }),
-    }).pipe(Effect.asVoid);
+    });
   }),
   prepareInstall: prepareInstall(),
   quitAndInstall: Effect.fn("ElectronUpdater.quitAndInstall")(function ({
@@ -360,6 +388,18 @@ export const make = ElectronUpdater.of({
   }) {
     return Effect.suspend(() => {
       const channel = autoUpdater.channel;
+      if (isMineForkUpdaterActive(autoUpdater)) {
+        return Effect.try({
+          try: () => quitAndInstallForkUpdate(autoUpdater, isForceRunAfter),
+          catch: (cause) =>
+            new ElectronUpdaterQuitAndInstallError({
+              channel,
+              isSilent,
+              isForceRunAfter,
+              cause,
+            }),
+        });
+      }
       if (autoUpdater instanceof AppImageUpdater) relaunchWithoutInheritedDescriptors(autoUpdater);
       if (autoUpdater instanceof DebUpdater) {
         const updater = autoUpdater as unknown as DebUpdaterInternals;

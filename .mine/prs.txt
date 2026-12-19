@@ -1,0 +1,5 @@
+# Upstream pingdotgg/t3code PRs to include in your own build.
+# One PR number per line; anything after # is a comment.
+# A PR is skipped automatically once it has been merged into the nightly you're building from.
+
+51076  # feat: agents can drive macOS apps in the background (computer use)
