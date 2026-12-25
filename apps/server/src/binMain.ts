@@ -25,6 +25,9 @@ export async function runCliCommand() {
     const { text } = await import("node:stream/consumers");
     // A worktree can hold more folders than fit in a Windows command line.
     removeRebuildableFolders(JSON.parse(await text(process.stdin)) as string[]);
+  } else if (command === "__computer-use") {
+    const { runComputerUseWorker } = await import("./computerUse/nativeWorker.ts");
+    await runComputerUseWorker(process.argv[3] === "--session");
   } else if (command === "__document-text") {
     const { extractOfficeText } = await import("./provider/officeText.ts");
     try {
