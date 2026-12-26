@@ -18,6 +18,13 @@ import {
 } from "electron-updater";
 
 import { CLOSE_INHERITED_FDS_THEN_EXEC } from "./appImageRelaunch.ts";
+import {
+  downloadForkUpdate,
+  emitStagedForkUpdate,
+  findMatchingStagedForkUpdate,
+  isMineForkUpdaterActive,
+  quitAndInstallForkUpdate,
+} from "./mineForkUpdater.ts";
 
 type AutoUpdater = typeof autoUpdater;
 type SpawnLog = (cmd: string, args?: Array<string>, ...rest: Array<unknown>) => Promise<boolean>;
@@ -257,6 +264,7 @@ const prepareInstall = (() => {
   // Timing out a caller cannot cancel Squirrel. Even a replacement ZIP must wait its turn.
   return Effect.fn("ElectronUpdater.prepareInstall")(
     function* () {
+      if (isMineForkUpdaterActive(autoUpdater)) return;
       if (!(autoUpdater instanceof MacUpdater)) return;
       if (!current && inFlight) yield* Deferred.await(inFlight).pipe(Effect.ignore);
       yield* Deferred.await(current ?? start());
@@ -338,15 +346,33 @@ export const make = ElectronUpdater.of({
         }
       },
       catch: (cause) => new ElectronUpdaterCheckForUpdatesError({ channel, cause }),
-    }).pipe(Effect.asVoid);
+    }).pipe(
+      Effect.flatMap((result) => {
+        const staged = findMatchingStagedForkUpdate(autoUpdater, result);
+        if (!staged) return Effect.void;
+        // Let handleUpdateAvailable finish applying release notes before advancing to downloaded.
+        return Effect.sleep("50 millis").pipe(
+          Effect.andThen(
+            Effect.sync(() => {
+              emitStagedForkUpdate(autoUpdater, staged);
+            }),
+          ),
+        );
+      }),
+    );
   }),
   downloadUpdate: Effect.callback<void, ElectronUpdaterDownloadUpdateError>((resume) => {
     const channel = autoUpdater.channel;
+    const succeed = () => resume(Effect.void);
+    const fail = (cause: unknown) =>
+      resume(Effect.fail(new ElectronUpdaterDownloadUpdateError({ channel, cause })));
+    if (isMineForkUpdaterActive(autoUpdater)) {
+      // A rebuild cannot be cancelled; on interruption it finishes staging in the background.
+      void downloadForkUpdate(autoUpdater).then(succeed, fail);
+      return;
+    }
     const token = new CancellationToken();
-    const settled = Promise.try(() => autoUpdater.downloadUpdate(token)).then(
-      () => resume(Effect.void),
-      (cause) => resume(Effect.fail(new ElectronUpdaterDownloadUpdateError({ channel, cause }))),
-    );
+    const settled = Promise.try(() => autoUpdater.downloadUpdate(token)).then(succeed, fail);
     // electron-updater reuses the same promise across channels until cancellation cleanup finishes.
     return Effect.promise(() => {
       token.cancel();
@@ -360,6 +386,18 @@ export const make = ElectronUpdater.of({
   }) {
     return Effect.suspend(() => {
       const channel = autoUpdater.channel;
+      if (isMineForkUpdaterActive(autoUpdater)) {
+        return Effect.try({
+          try: () => quitAndInstallForkUpdate(autoUpdater, isForceRunAfter),
+          catch: (cause) =>
+            new ElectronUpdaterQuitAndInstallError({
+              channel,
+              isSilent,
+              isForceRunAfter,
+              cause,
+            }),
+        });
+      }
       if (autoUpdater instanceof AppImageUpdater) relaunchWithoutInheritedDescriptors(autoUpdater);
       if (autoUpdater instanceof DebUpdater) {
         const updater = autoUpdater as unknown as DebUpdaterInternals;
