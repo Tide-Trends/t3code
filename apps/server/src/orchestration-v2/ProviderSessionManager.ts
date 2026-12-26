@@ -658,12 +658,15 @@ export const layerWithOptions = (
               mcpProject: undefined,
               browser: true,
               device: false,
+              computer: false,
               tools: EMPTY_MCP_PROVIDER_SESSION_TOOLS,
             };
           let settingsRead: ServerSettingsValue | undefined;
           return yield* Effect.gen(function* () {
+            const platform = yield* HostProcess.Platform;
             const settings = yield* serverSettings.value.getSettings;
             settingsRead = settings;
+            const computer = platform === "darwin" && settings.enableAgentComputerAccess;
             const thread = yield* projectionStore.getThread(threadId);
             const mcp = {
               mcpProject: mcpProjectFor(settings, thread),
@@ -689,6 +692,7 @@ export const layerWithOptions = (
                     settings.enableDeviceSupport &&
                     !deviceOverridden &&
                     settings.enableAgentDeviceAccess,
+                  computer,
                 };
             }
             const effective = resolveProjectSettings(settings, thread.projectId).settings;
@@ -696,6 +700,7 @@ export const layerWithOptions = (
               ...mcp,
               browser: effective.enableAgentBrowserAccess,
               device: settings.enableDeviceSupport && effective.enableAgentDeviceAccess,
+              computer,
             };
           }).pipe(
             Effect.catch((cause) =>
@@ -725,6 +730,7 @@ export const layerWithOptions = (
                   browser: false,
                   device: false,
                   mcpProject: undefined,
+                  computer: false,
                   tools: agentTools([], [...lastKnown, ...threadOff], serversOff),
                 };
               }),
@@ -914,6 +920,7 @@ export const layerWithOptions = (
               mcpProject,
               browser: browserToolsAvailable,
               device: deviceToolsAvailable,
+              computer: computerToolsAvailable,
               tools: configured,
             } = yield* agentAccessSettings(threadId);
             const routedFingerprint = mcpGatewayEnabled ? configured.fingerprint : undefined;
@@ -926,6 +933,7 @@ export const layerWithOptions = (
             ]);
             if (browserToolsAvailable) capabilities.add("preview");
             if (deviceToolsAvailable) capabilities.add("device");
+            if (computerToolsAvailable) capabilities.add("computer");
             const backgroundWait = yield* registry.get(providerInstanceId).pipe(
               Effect.flatMap((adapter) => adapter.getCapabilities()),
               Effect.map((adapter) => adapter.tools.supportsBackgroundWait === true),
@@ -959,6 +967,7 @@ export const layerWithOptions = (
                 resolved.thread.providerInstanceId === providerInstanceId &&
                 resolved.capabilities.has("preview") === browserToolsAvailable &&
                 resolved.capabilities.has("device") === deviceToolsAvailable &&
+                resolved.capabilities.has("computer") === computerToolsAvailable &&
                 // A failed capability read cannot tell that the live credential is wrong.
                 (Option.isNone(backgroundWait) ||
                   resolved.capabilities.has("background-wait") === backgroundWait.value) &&

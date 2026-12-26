@@ -6,6 +6,7 @@ import {
   type DesktopTelemetryCancelDesktopUpdate,
   type DesktopTelemetryCommitDesktopUpdate,
   type DesktopTelemetryRequestDesktopUpdate,
+  type DesktopTelemetryShowComputerCursor,
   type DesktopUpdateStatusReport,
 } from "@t3tools/contracts/resourceTelemetry";
 import * as Cause from "effect/Cause";
@@ -78,6 +79,8 @@ export class DesktopTelemetryPublisher extends Context.Service<
     readonly updateRequests: Stream.Stream<DesktopTelemetryRequestDesktopUpdate>;
     readonly updateCommits: Stream.Stream<DesktopTelemetryCommitDesktopUpdate>;
     readonly updateCancellations: Stream.Stream<DesktopTelemetryCancelDesktopUpdate>;
+    /** Agent cursor positions from computer-use actions. Single consumer. */
+    readonly computerCursorRequests: Stream.Stream<DesktopTelemetryShowComputerCursor>;
   }
 >()("@t3tools/desktop/telemetry/DesktopTelemetryPublisher") {}
 
@@ -188,6 +191,7 @@ export const make = Effect.fn("desktop.telemetryPublisher.make")(function* () {
   const updateRequestQueue = yield* Queue.unbounded<DesktopTelemetryRequestDesktopUpdate>();
   const updateCommitQueue = yield* Queue.unbounded<DesktopTelemetryCommitDesktopUpdate>();
   const updateCancellationQueue = yield* Queue.unbounded<DesktopTelemetryCancelDesktopUpdate>();
+  const computerCursorQueue = yield* Queue.sliding<DesktopTelemetryShowComputerCursor>(8);
 
   const offer = (event: PowerEvent): void => {
     Queue.offerUnsafe(powerEvents, event);
@@ -384,6 +388,8 @@ export const make = Effect.fn("desktop.telemetryPublisher.make")(function* () {
         return Queue.offer(updateCancellationQueue, message).pipe(Effect.asVoid);
       case "revealItemInFolder":
         return shell.showItemInFolder(message.path);
+      case "showComputerCursor":
+        return Queue.offer(computerCursorQueue, message).pipe(Effect.asVoid);
       case "serverReady":
         return Effect.void;
     }
@@ -462,6 +468,7 @@ export const make = Effect.fn("desktop.telemetryPublisher.make")(function* () {
     updateRequests: Stream.fromQueue(updateRequestQueue),
     updateCommits: Stream.fromQueue(updateCommitQueue),
     updateCancellations: Stream.fromQueue(updateCancellationQueue),
+    computerCursorRequests: Stream.fromQueue(computerCursorQueue),
   });
 });
 

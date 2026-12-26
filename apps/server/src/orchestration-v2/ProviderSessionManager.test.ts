@@ -1001,6 +1001,7 @@ function runBrowserAccessScenario(input: {
   readonly deviceOverride?: boolean;
   readonly enableAgentDeviceAccess?: boolean;
   readonly enableDeviceSupport?: boolean;
+  readonly enableAgentComputerAccess?: boolean;
   readonly createThread?: boolean;
   readonly projectExists?: boolean;
   readonly delegatedBy?: ThreadId;
@@ -1070,6 +1071,9 @@ function runBrowserAccessScenario(input: {
               ...(input.enableDeviceSupport === undefined
                 ? {}
                 : { enableDeviceSupport: input.enableDeviceSupport }),
+              ...(input.enableAgentComputerAccess === undefined
+                ? {}
+                : { enableAgentComputerAccess: input.enableAgentComputerAccess }),
               projectSettingsOverrides: {
                 [projectId]: {
                   enableAgentBrowserAccess: input.projectOverride,
@@ -3288,6 +3292,39 @@ it.effect("ProviderSessionManagerV2 withholds device tools while device support 
       missingProject?.capabilities?.has("device"),
       "agent device access granted device tools with device support off for a missing project",
     );
+  }),
+);
+
+it.effect("ProviderSessionManagerV2 grants computer capability only on macOS when enabled", () =>
+  Effect.gen(function* () {
+    const enabledOnMac = yield* runBrowserAccessScenario({
+      enableAgentBrowserAccess: false,
+      projectOverride: false,
+      enableAgentComputerAccess: true,
+    }).pipe(Effect.provideService(HostProcess.Platform, "darwin"));
+    assert.isTrue(enabledOnMac?.capabilities?.has("computer"));
+
+    const disabledOnMac = yield* runBrowserAccessScenario({
+      enableAgentBrowserAccess: false,
+      projectOverride: false,
+      enableAgentComputerAccess: false,
+    }).pipe(Effect.provideService(HostProcess.Platform, "darwin"));
+    assert.isFalse(disabledOnMac?.capabilities?.has("computer"));
+
+    const enabledOnLinux = yield* runBrowserAccessScenario({
+      enableAgentBrowserAccess: false,
+      projectOverride: false,
+      enableAgentComputerAccess: true,
+    }).pipe(Effect.provideService(HostProcess.Platform, "linux"));
+    assert.isFalse(enabledOnLinux?.capabilities?.has("computer"));
+
+    const missingProjectOnMac = yield* runBrowserAccessScenario({
+      enableAgentBrowserAccess: false,
+      projectOverride: false,
+      enableAgentComputerAccess: true,
+      projectExists: false,
+    }).pipe(Effect.provideService(HostProcess.Platform, "darwin"));
+    assert.isTrue(missingProjectOnMac?.capabilities?.has("computer"));
   }),
 );
 
