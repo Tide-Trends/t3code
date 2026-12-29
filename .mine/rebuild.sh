@@ -6,6 +6,7 @@
 #   .mine/rebuild.sh --stage-only             build if needed (even on battery) and stage for in-app restart
 #   .mine/rebuild.sh --install                only install an already-built (staged) app, if T3 Code isn't running
 #   .mine/rebuild.sh --install-after-exit PID wait for PID + app to exit, install staged app, and relaunch
+#   .mine/rebuild.sh --sign-current           copy the currently installed app to staging and sign it
 #
 # Runs every few hours from launchd (see .mine/README.md). Logs: ~/Library/Logs/t3code-mine/
 set -euo pipefail
@@ -64,7 +65,7 @@ STAGE_ONLY=0
 case "$MODE" in
   --force) FORCE=1 ;;
   --stage-only) STAGE_ONLY=1 ;;
-  --install|--install-after-exit|"") ;;
+  --install|--install-after-exit|--sign-current|"") ;;
   *) echo "Unknown option: $MODE"; exit 2 ;;
 esac
 
@@ -101,6 +102,81 @@ trap cleanup EXIT
 
 # Fixed-string match: the app name contains regex characters like "(".
 app_running() { ps -axo command= | grep -F "$APP/Contents/MacOS/" | grep -vq -F "grep"; }
+
+# Sign the staged .app with a stable local Developer ID (or Apple Development) certificate so
+# macOS Keychain ACLs and TCC Privacy & Security permissions bind to the Team ID + bundle ID
+# instead of a per-build ad-hoc CDHash that resets on every update.
+sign_app() {
+  local target_app="$1"
+  local identity="${MINE_SIGN_IDENTITY:-}"
+  if [ -z "$identity" ]; then
+    identity=$(security find-identity -v -p codesigning 2>/dev/null \
+      | sed -n 's/^[[:space:]]*[0-9]*)[[:space:]]*\([0-9A-F]\{40\}\)[[:space:]]*"Developer ID Application: .*"/\1/p' \
+      | head -1 || true)
+  fi
+  if [ -z "$identity" ]; then
+    identity=$(security find-identity -v -p codesigning 2>/dev/null \
+      | sed -n 's/^[[:space:]]*[0-9]*)[[:space:]]*\([0-9A-F]\{40\}\)[[:space:]]*"Apple Development: .*"/\1/p' \
+      | head -1 || true)
+  fi
+  if [ -z "$identity" ]; then
+    echo "WARNING: No valid Developer ID Application or Apple Development signing identity found; leaving app ad-hoc signed."
+    notify "T3 Code (Mine) signing skipped" "No valid code-signing certificate found in login keychain."
+    return 0
+  fi
+
+  local ent_plist
+  ent_plist=$(mktemp -t t3code-mine-entitlements)
+  cat > "$ent_plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+  <dict>
+    <key>com.apple.security.cs.allow-jit</key>
+    <true/>
+    <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+    <true/>
+    <key>com.apple.security.cs.disable-library-validation</key>
+    <true/>
+    <key>com.apple.security.automation.apple-events</key>
+    <true/>
+    <key>com.apple.security.device.camera</key>
+    <true/>
+    <key>com.apple.security.device.audio-input</key>
+    <true/>
+  </dict>
+</plist>
+PLIST
+
+  echo "== sign $target_app ($identity)"
+  if ! NODE_PATH="$REPO/scripts/node_modules" node - "$target_app" "$identity" "$ent_plist" <<'JS'
+const { sign } = require("@electron/osx-sign");
+const [app, identity, entitlements] = process.argv.slice(2);
+sign({
+  app,
+  platform: "darwin",
+  identity,
+  batchCodesignCalls: true,
+  preAutoEntitlements: false,
+  preEmbedProvisioningProfile: false,
+  ignore: (file) => file.includes("/Contents/Resources/server-compile-cache/"),
+  optionsForFile: () => ({
+    entitlements,
+    hardenedRuntime: true,
+    timestamp: "none",
+  }),
+}).catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+JS
+  then
+    rm -f "$ent_plist"
+    fail "Failed to code-sign $target_app with identity $identity"
+  fi
+  rm -f "$ent_plist"
+  codesign --verify --deep --strict "$target_app" || fail "Code signature verification failed for $target_app"
+}
 
 install_staged() {
   [ -d "$STAGED" ] || { echo "Nothing staged."; return 0; }
@@ -140,6 +216,21 @@ offer_restart() {
 }
 
 if [ "$MODE" = "--install" ]; then install_staged; exit 0; fi
+
+if [ "$MODE" = "--sign-current" ]; then
+  [ -d "$APP" ] || fail "App not found at $APP"
+  rm -rf "$STAGED"
+  ditto "$APP" "$STAGED"
+  sign_app "$STAGED"
+  [ -f "$STATE/installed-build" ] && cp "$STATE/installed-build" "$STATE/staged-build"
+  echo "== staged signed copy of current app at $STAGED"
+  if ! app_running; then
+    install_staged
+  else
+    echo "T3 Code is running; quit it and run '.mine/rebuild.sh --install' to install the signed app."
+  fi
+  exit 0
+fi
 
 if [ "$MODE" = "--install-after-exit" ]; then
   for _ in $(seq 1 60); do
@@ -588,6 +679,8 @@ rm -rf "$STAGED"
 ditto "$SRC" "$STAGED"
 hdiutil detach "$MNT" >/dev/null || true
 rm -rf "$MNT" release
+
+sign_app "$STAGED"
 
 git push --quiet --force origin mine/build || echo "(could not push mine/build; continuing)"
 printf '%s +%s + mine/features\n%s\n' "$TAG" "${APPLIED:- no PRs}" "$FINGERPRINT" > "$STATE/staged-build"
