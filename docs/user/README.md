@@ -32,6 +32,7 @@ To work from a [phone or browser](./remote-access.md), keep that computer awake.
 
 - [Browser, profiles and recordings](./browser.md)
 - [Devices](./devices.md)
+- [Computer use](./computer-use.md)
 - [Visual replies and MCP apps](./html-renders.md)
 - [SnapShots](./snap-shot.md)
 - [Voice input](./voice-input.md)

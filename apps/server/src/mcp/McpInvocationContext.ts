@@ -21,6 +21,7 @@ import { formatThreadLink, hostedThreadLink } from "@t3tools/shared/threadLinks"
 
 const ALL_MCP_CAPABILITIES = [
   "preview",
+  "computer",
   "orchestration",
   "worktree",
   "device",
@@ -266,6 +267,13 @@ export const captainsOnly = (): boolean => {
   const fiber = Fiber.getCurrent();
   const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
   return scope === undefined || scope.capabilities.has("captain");
+};
+
+/** `hiddenFromOutsideClients`, and hidden unless the host enables native computer use. */
+export const hiddenWithoutComputerUse = (): boolean => {
+  const fiber = Fiber.getCurrent();
+  const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
+  return scope === undefined || (scope.thread !== undefined && scope.capabilities.has("computer"));
 };
 
 /** `McpSchema.EnabledWhen` for tools only a client outside a thread drives, such as the CLI. */
