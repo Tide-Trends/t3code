@@ -81,6 +81,7 @@ import * as PullRequestProviderRegistry from "../pullRequest/PullRequestProvider
 import * as PullRequestReadCache from "../pullRequest/PullRequestReadCache.ts";
 import * as PullRequestReviewGuideService from "../pullRequest/PullRequestReviewGuideService.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
+import * as DesktopTelemetryReceiver from "../resourceTelemetry/DesktopTelemetryReceiver.ts";
 import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as NativeTelemetryClient from "../resourceTelemetry/NativeTelemetryClient.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -174,6 +175,7 @@ const layerRoot = Layer.mergeAll(
   ProviderRegistry.layerEmpty,
   layerEmptyProviderInstanceRegistry,
   ProviderInstallationGate.layer,
+  DesktopTelemetryReceiver.layerTest(),
   ThreadViewers.layer,
   MilestoneHub.layer,
   WorktreeSetupTracker.layer,
@@ -378,7 +380,9 @@ it.layer(layerAdvertisedTools)("AgentContextBudget", (it) => {
                 const enabledWhen = Context.getOrUndefined(annotations, McpSchema.EnabledWhen);
                 return (
                   enabledWhen !== McpInvocationContext.hiddenFromThreads &&
-                  enabledWhen !== McpInvocationContext.linkedCallersOnly
+                  enabledWhen !== McpInvocationContext.linkedCallersOnly &&
+                  // Off by default and macOS-only, so default sessions are not offered them.
+                  enabledWhen !== McpInvocationContext.hiddenWithoutComputerUse
                 );
               })
               .map(({ tool }) => ({

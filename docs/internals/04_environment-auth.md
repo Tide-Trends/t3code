@@ -25,6 +25,11 @@ login nor a socket handshake authorizes an RPC. Check each method in
   Hide the picker without it. Plain typed answers need only the method grant.
 - Saving project scripts requires both `settings:write` and
   `orchestration:operate` on every path. Keep gate scripts out of MCP scheduling.
+- Grant the `computer` MCP capability only to provider sessions started on a macOS host with Agent
+  computer access on, never to clients outside a thread. Every snapshot, launch and batch step
+  [re-reads settings](../../apps/server/src/computerUse/ComputerUse.ts), so revoking access or an app
+  stops the next step, not the next session. A running step finishes. Turning captures off refuses
+  new captures, but steps aimed at a point in an earlier capture still run.
 
 ## Non-standard principals
 

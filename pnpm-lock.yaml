@@ -1174,6 +1174,9 @@ importers:
       '@breezystack/lamejs':
         specifier: 1.2.7
         version: 1.2.7
+      '@crowecawcaw/xa11y':
+        specifier: 0.15.4
+        version: 0.15.4
       '@cursor/sdk':
         specifier: 1.7.0
         version: 1.7.0(patch_hash=3035bdac6cb797c1c2a44af8c6f23ff17700f3b9dea79a6352f7f7a2279a9d17)(zod@4.6.7)
